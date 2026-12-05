@@ -134,12 +134,15 @@ def rff(phi: Tensor, v: Tensor, dim: int) -> Tensor:
     return v.unsqueeze(-1) * (math.sqrt(2.0 / dim) * torch.cos(phi @ w.T + b))
 
 
-def posterior(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float, rff_dim: int | None = None) -> dict:
+def posterior(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float, rff_dim: int | None = None,
+              joint: bool = True) -> dict:
     """A plain head's Student-t process posterior in its warped space z at the T targets (TabICL_DeepGP._post):
     mean mu (T,), function features phi (T, R) with K_f = phi phi^T, noise variance s2 (T,), the targets' warp
     parameters wp (T, W), float64. out (1, T + n, channels): the head at the targets, then at the n context inputs
     (float32); y (1, n): the context labels; nu: the prior's degrees of freedom. rff_dim: the kernel through that many
-    random Fourier features (gp_condition's low-rank path, R = rff_dim, O(n D^2)); None: exact (R = T, O(n^3))."""
+    random Fourier features (gp_condition's low-rank path, R = rff_dim, O(n D^2)); None: exact (R = T, O(n^3)).
+    joint=False (exact kernel only): the targets' variances without the covariance between them, phi (T, 1) their
+    standard deviations, O(T n^2) instead of O(T^2 n + T^3)."""
     hw, ww = widths(rank, n_bins)
     n = y.shape[1]
     o_t, o_c = out[:, :-n, :hw].to(GP_DTYPE), out[:, -n:, :hw].to(GP_DTYPE)
@@ -166,17 +169,26 @@ def posterior(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: f
         beta = (resid.pow(2).squeeze(-1) * d_inv).sum(1) - (rhs * torch.cholesky_solve(rhs, lm2)).sum((1, 2))
     else:
         # the exact GP posterior (gp_condition): mean and covariance of f at the targets
-        k = kernel(torch.cat([phi_t, phi_c], 1), torch.cat([v_t, v_c], 1))
-        k_tt, k_tc, k_cc = k[:, :t, :t], k[:, :t, t:], k[:, t:, t:]
+        k_cc = kernel(phi_c, v_c)
+        k_tc = kernel(phi_t, v_t, phi_c, v_c)
         lc = chol(k_cc + torch.diag_embed(s_c.pow(2)), jit)
         mu = m_t + (k_tc @ torch.cholesky_solve(resid, lc)).squeeze(-1)
-        cov = k_tt - k_tc @ torch.cholesky_solve(k_tc.transpose(1, 2), lc)
-        cov = 0.5 * (cov + cov.transpose(1, 2))
-        scale = cov.diagonal(dim1=-2, dim2=-1).mean(-1).clamp_min(1.0).view(-1, 1, 1)
-        feat = chol(cov + 1e-8 * scale * torch.eye(t, dtype=cov.dtype, device=cov.device), jit)
-        r_out = t
+        if joint:
+            cov = kernel(phi_t, v_t) - k_tc @ torch.cholesky_solve(k_tc.transpose(1, 2), lc)
+            cov = 0.5 * (cov + cov.transpose(1, 2))
+            scale = cov.diagonal(dim1=-2, dim2=-1).mean(-1).clamp_min(1.0).view(-1, 1, 1)
+            feat = chol(cov + 1e-8 * scale * torch.eye(t, dtype=cov.dtype, device=cov.device), jit)
+            r_out = t
+        else:
+            # the diagonal of the same covariance, with the two jitters the factorisation above adds to it
+            w = torch.linalg.solve_triangular(lc, k_tc.transpose(1, 2), upper=False)
+            var = v_t.pow(2) - w.pow(2).sum(1)
+            var = var + 1e-8 * var.mean(-1, keepdim=True).clamp_min(1.0)
+            var = var + jit * var.mean(-1, keepdim=True).clamp_min(1.0)
+            feat = var.sqrt().unsqueeze(-1)
+            r_out = 1
         # tp_condition's beta, the chi^2 of the context residuals under the prior
-        beta = (resid * torch.cholesky_solve(resid, chol(kernel(phi_c, v_c) + torch.diag_embed(s_c.pow(2)), jit))).sum((1, 2))
+        beta = (resid * torch.cholesky_solve(resid, lc)).sum((1, 2))
     post = torch.cat([mu.unsqueeze(-1), o_t[..., 1:2], feat * math.sqrt(r_out)], -1).float()
 
     # the Student-t process (tp_condition): every variance times f = (nu + beta - 2) / (nu + n - 2)
@@ -193,13 +205,15 @@ def posterior(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: f
                 wp=out[0, :t, hw:hw + ww].double())
 
 
-def draws(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float, rff_dim: int | None = None) -> dict:
+def draws(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float, rff_dim: int | None = None,
+          joint: bool = True) -> dict:
     """A latent head's K draws (warp_hyper_infer.draws): each the Student-t process posterior of its own head pass in
     its own warped space, weighted by its evidence p(y_C | z_k). out (K, T + n, channels) float64; y (1, n) the context
     labels; nu (K,) the prior's degrees of freedom. Returns mu (K, T), cov_f (K, T, T), noise (K, T) variances, the log
     evidence ev (K,) (the weights are its softmax over all draws), the targets' warps wp (K, T, W) and the posterior
     degrees of freedom nu + n (K,). rff_dim: each draw's kernel
-    through that many random Fourier features, by the inversion lemma (ml_frozen.tp_draws_rff); None: exact."""
+    through that many random Fourier features, by the inversion lemma (ml_frozen.tp_draws_rff); None: exact.
+    joint=False: var_f (K, T), the diagonal of cov_f, in its place, without the (K, T, T) covariance."""
     hw, ww = widths(rank, n_bins)
     n = y.shape[1]
     t = out.shape[1] - n
@@ -218,7 +232,10 @@ def draws(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float
         beta = (rc[..., 0] * rc[..., 0] / sc).sum(1) - (u * au).sum((1, 2))
         half_logdet = la.diagonal(dim1=-2, dim2=-1).log().sum(-1) + 0.5 * sc.log().sum(-1)      # of K_cc + S_c
         w = torch.linalg.solve_triangular(la, at.transpose(1, 2), upper=False)
-        cov = w.transpose(1, 2) @ w                                                 # A_t M^-1 A_t^T
+        if joint:
+            cov = w.transpose(1, 2) @ w                                             # A_t M^-1 A_t^T
+        else:
+            var = w.pow(2).sum(1)
     else:
         # condition_blocks: the context block's Cholesky, alpha = (K_cc + D_c)^-1 r, K_tc, the posterior covariance
         k_cc = kernel(phi[:, t:], v[:, t:])
@@ -227,7 +244,11 @@ def draws(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float
         del k_cc
         alpha = torch.cholesky_solve(rc, lc)
         k_tc = kernel(phi[:, :t], v[:, :t], phi[:, t:], v[:, t:])
-        cov = kernel(phi[:, :t], v[:, :t]) - k_tc @ torch.cholesky_solve(k_tc.transpose(1, 2), lc)
+        if joint:
+            cov = kernel(phi[:, :t], v[:, :t]) - k_tc @ torch.cholesky_solve(k_tc.transpose(1, 2), lc)
+        else:
+            w = torch.linalg.solve_triangular(lc, k_tc.transpose(1, 2), upper=False)
+            var = v[:, :t].pow(2) - w.pow(2).sum(1)
         mu = m[:, :t] + (k_tc @ alpha).squeeze(-1)
         beta = (rc * alpha).sum((1, 2))
         half_logdet = lc.diagonal(dim1=-2, dim2=-1).log().sum(-1)
@@ -235,6 +256,9 @@ def draws(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: float
     ev = (jac_c.sum(-1) + torch.lgamma((nu + n) / 2) - torch.lgamma(nu / 2) - 0.5 * n * torch.log((nu - 2) * math.pi)
           - half_logdet - 0.5 * (nu + n) * torch.log1p(beta / (nu - 2)))
     f = ((nu + beta - 2) / (nu + n - 2)).clamp_min(1e-3)
-    cov = 0.5 * (cov + cov.transpose(1, 2))
-    return dict(mu=mu, cov_f=f[:, None, None] * cov, noise=f[:, None] * sig[:, :t].pow(2),
-                ev=ev, wp=out[:, :t, hw:hw + ww], nu=nu + n)
+    p = dict(mu=mu, noise=f[:, None] * sig[:, :t].pow(2), ev=ev, wp=out[:, :t, hw:hw + ww], nu=nu + n)
+    if joint:
+        p["cov_f"] = f[:, None, None] * (0.5 * (cov + cov.transpose(1, 2)))
+    else:
+        p["var_f"] = f[:, None] * var
+    return p

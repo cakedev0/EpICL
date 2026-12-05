@@ -178,7 +178,7 @@ class EpICLNet(nn.Module):
         g = self.features(x, y, ctx)
         if not c.get("latent"):
             nu = c["nu_min"] + F.softplus(self.tail.gp_nu_raw)
-            p = gp.posterior(self.head(g, n), y, nu, c["gp_rank"], c["warp_bins"], jit, rff_dim)
+            p = gp.posterior(self.head(g, n), y, nu, c["gp_rank"], c["warp_bins"], jit, rff_dim, joint)
             d = dict(w=torch.ones(1), nu=torch.tensor([float(nu.double()) + n]), mu=p["mu"][None],
                      var_f=p["phi"].pow(2).sum(-1)[None], noise=p["s2"][None], wp=p["wp"][None])
             if joint:
@@ -190,10 +190,9 @@ class EpICLNet(nn.Module):
             ps = []                                                     # CHUNK draws at a time: bounded memory
             for i in range(0, n_draws, CHUNK):
                 out = self.head((g.unsqueeze(1) + self.tail.zproj(z[:, i:i + CHUNK]).unsqueeze(2)).flatten(0, 1), n).double()
-                p = gp.draws(out, y, nu.expand(len(out)), c["gp_rank"], c["warp_bins"], jit, rff_dim)
-                p["var_f"] = p["cov_f"].diagonal(dim1=-2, dim2=-1)
-                if not joint:
-                    del p["cov_f"]
+                p = gp.draws(out, y, nu.expand(len(out)), c["gp_rank"], c["warp_bins"], jit, rff_dim, joint)
+                if joint:
+                    p["var_f"] = p["cov_f"].diagonal(dim1=-2, dim2=-1)
                 ps.append({k: v.cpu() for k, v in p.items()})
             p = {k: torch.cat([q[k] for q in ps]) for k in ps[0]}
             d = dict(w=torch.log_softmax(p["ev"], 0).exp(), nu=p["nu"], mu=p["mu"], var_f=p["var_f"], noise=p["noise"], wp=p["wp"])

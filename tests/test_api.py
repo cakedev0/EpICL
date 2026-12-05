@@ -49,6 +49,17 @@ def test_batching_does_not_change_marginals(model, data):
     assert np.allclose(small.predict(xq), model.predict(xq), rtol=1e-4)
 
 
+def test_marginal_pass_matches_joint_pass(model, data):
+    xq = data[2]
+    m = clone(model).fit(model.X_, model.y_ * model.y_scale_ + model.y_mean_)
+    alphas = [0.05, 0.5, 0.95]
+    q, e = m.predict_quantiles(xq, alphas), m.predict_epistemic(xq)          # a marginal pass: variances only
+    cov = m.predict_cov(xq, noise=False)                                     # a joint pass, which the next call reuses
+    assert m._cache["joint"]
+    assert np.allclose(m.predict_quantiles(xq, alphas), q, rtol=1e-5, atol=1e-7)
+    assert np.allclose(np.sqrt(np.diag(cov)), e, rtol=1e-5)
+
+
 def test_sample_joint(model, data):
     xq = data[2][:20]
     d = model.sample_joint(xq, n_samples=4000, random_state=0)
