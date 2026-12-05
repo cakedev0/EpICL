@@ -65,6 +65,18 @@ def test_sample_joint(model, data):
     assert np.allclose(np.quantile(f, [0.1, 0.9], axis=0), [lo, hi], atol=0.15 * model.predict_epistemic(xq).max())
 
 
+def test_call_order_does_not_change_predictions(model, data):
+    xq = data[2]
+    m = clone(model).fit(model.X_, model.y_ * model.y_scale_ + model.y_mean_)
+    q = m.predict_quantiles(xq, [0.1, 0.9])                  # first, without the mean and the split of the variance
+    yq = data[1][:len(xq)]
+    lp = m.predict_logpdf(xq, yq)
+    assert np.array_equal(m.predict(xq), model.predict(xq))
+    assert np.array_equal(m.predict_epistemic(xq), model.predict_epistemic(xq))
+    assert np.array_equal(q, model.predict_quantiles(xq, [0.1, 0.9]))
+    assert np.array_equal(lp, model.predict_logpdf(xq, yq))
+
+
 def test_parameters_take_effect_at_fit(data):
     xc, yc, xq, _ = data
     m = EpICLRegressor(size="small", latent=True, n_estimators=1, n_draws=4, weights=WEIGHTS, device="cpu").fit(xc, yc)

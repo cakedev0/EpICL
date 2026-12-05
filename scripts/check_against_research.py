@@ -185,7 +185,7 @@ def package(size: str, latent: bool, xc, yc, xq, weights: str, draws: int, rff: 
     from epicl import EpICLRegressor, law
     r = EpICLRegressor(size=size, latent=latent, n_estimators=M, n_draws=draws, rff=rff, weights=weights,
                        device="cpu").fit(xc, yc)
-    o = r._law(xq, joint=True)
+    o = r._moments(xq, joint=True)
     d = o["parts"][0]
     bins = r._net().config["warp_bins"]
     P = {k: d[k] for k in ("mu", "var_f", "noise", "wp", "nu", "w")}
@@ -219,7 +219,7 @@ def copula_check(size: str, latent: bool, run: str, xc, yc, ys, xq, weights: str
     rel = lambda u, v: float(np.max(np.abs(np.asarray(u) - np.asarray(v))) / max(np.max(np.abs(np.asarray(v))), 1e-12))
     r = KumoEpiRegressor(size=size, latent=latent, n_estimators=M, n_draws=draws, weights=weights, device="cpu",
                          shared_trunk=False).fit(xc, yc)                # the research runs Kumo-Tabular whole
-    o = r._law(xq, joint=True)
+    o = r._moments(xq, joint=True)
     p = o["parts"][0]
     P = dict(q=p["F"].q.numpy(), mean=o["mean"].numpy(), epi2=o["epi2"].numpy(), alea2=o["alea2"].numpy())
     yt_t = torch.as_tensor(yt)[:, None]
@@ -345,7 +345,7 @@ def tfm_check(size: str, run: str, xc, yc, ys, xq, weights: str, jit: float, yt)
     mu, sd = yc.mean(), yc.std()
     r = EpiCopulaRegressor(marginals=lambda X, a: q.double().numpy() * sd + mu, fit_marginals=False, size=size,
                            n_estimators=1, weights=weights, device="cpu").fit(xc, yc)
-    o = r._law(xq, joint=True)
+    o = r._moments(xq, joint=True)
     f = o["parts"][0]["F"]
     yt_t = torch.as_tensor(yt)[:, None]
     P = dict(logpdf=f.logpdf(yt_t)[:, 0].numpy(), cdf=f.cdf(yt_t)[:, 0].numpy(), mean=f.q.mean(1).numpy())
