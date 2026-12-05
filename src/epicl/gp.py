@@ -188,7 +188,7 @@ def posterior(out: Tensor, y: Tensor, nu: Tensor, rank: int, n_bins: int, jit: f
             feat = var.sqrt().unsqueeze(-1)
             r_out = 1
         # tp_condition's beta, the chi^2 of the context residuals under the prior
-        beta = (resid * torch.cholesky_solve(resid, chol(kernel(phi_c, v_c) + torch.diag_embed(s_c.pow(2)), jit))).sum((1, 2))
+        beta = (resid * torch.cholesky_solve(resid, lc)).sum((1, 2))
     post = torch.cat([mu.unsqueeze(-1), o_t[..., 1:2], feat * math.sqrt(r_out)], -1).float()
 
     # the Student-t process (tp_condition): every variance times f = (nu + beta - 2) / (nu + n - 2)
