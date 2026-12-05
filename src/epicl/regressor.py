@@ -203,29 +203,44 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         return ([X] if joint else [X[i:i + bs] for i in range(0, len(X), bs)]), key, X
 
     def _law(self, X, joint: bool = False) -> dict:
-        """The marginal laws at the rows of X and their split (law.split), in the standardised y; joint: one pass over
-        all rows, with the function covariance between them. The last call is cached."""
+        """The marginal laws at the rows of X, in the standardised y; joint: one pass over all rows, with the function
+        covariance between them. The last call is cached."""
         blocks, key, _ = self._blocks(X, joint)
         if key is None:
             return self._cache
-        bins, t0, parts = self._net().config["warp_bins"], time.time(), []
+        t0, parts = time.time(), []
         with _threads(self.n_jobs):
             for j, b in enumerate(blocks):
-                views = self._views(b, joint)
-                d = {k: torch.cat([e[k] for e in views]) for k in views[0]}   # the mixture of the views' laws
-                parts.append(d | law.split(d, bins, self.device_))
+                parts.append(self._part(self._views(b, joint)))
                 self._log(f"block {j + 1}/{len(blocks)}: {len(b)} rows x {self.views_.n} estimators", t0)
-        o = {k: torch.cat([p[k] for p in parts]) for k in ("mean", "epi2", "alea2")}
-        self._cache = o | {"key": key, "joint": joint, "parts": parts}
+        self._cache = {"key": key, "joint": joint, "parts": parts}
         return self._cache
+
+    def _part(self, views: list[dict]) -> dict:
+        """The law of a block of rows from its views: their mixture."""
+        return {k: torch.cat([e[k] for e in views]) for k in views[0]}
+
+    def _split(self, p: dict) -> dict:
+        """The mean of a block of rows and the split of their variance: mean, epi2, alea2."""
+        return law.split(p, self._net().config["warp_bins"], self.device_)
+
+    def _moments(self, X, joint: bool = False) -> dict:
+        """_law with the mean and the split of the variance of each row (mean, epi2, alea2): a quadrature per row,
+        run at the first call that needs it and kept with the cached law."""
+        o = self._law(X, joint)
+        if "mean" not in o:
+            with _threads(self.n_jobs):
+                ms = [self._split(p) for p in o["parts"]]
+            o.update({k: torch.cat([m[k] for m in ms]) for k in ("mean", "epi2", "alea2")})
+        return o
 
     def predict(self, X) -> np.ndarray:
         """The predictive mean."""
-        return self._law(X)["mean"].numpy() * self.y_scale_ + self.y_mean_
+        return self._moments(X)["mean"].numpy() * self.y_scale_ + self.y_mean_
 
     def predict_std(self, X) -> np.ndarray:
         """The total predictive standard deviation."""
-        o = self._law(X)
+        o = self._moments(X)
         return (o["epi2"] + o["alea2"]).sqrt().numpy() * self.y_scale_
 
     def predict_quantiles(self, X, alphas=(0.05, 0.5, 0.95)) -> np.ndarray:
@@ -250,8 +265,8 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         ys = self._y(X, y)
         bins, i, out = self._net().config["warp_bins"], 0, []
         for p in self._law(X)["parts"]:
-            out.append(self._marginal_logpdf(p, ys[i:i + len(p["mean"])], bins))
-            i += len(p["mean"])
+            out.append(self._marginal_logpdf(p, ys[i:i + self._rows(p)], bins))
+            i += self._rows(p)
         return torch.cat(out).numpy() - np.log(self.y_scale_)
 
     def predict_cdf(self, X, y) -> np.ndarray:
@@ -259,8 +274,8 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         ys = self._y(X, y)
         bins, i, out = self._net().config["warp_bins"], 0, []
         for p in self._law(X)["parts"]:
-            out.append(self._marginal_cdf(p, ys[i:i + len(p["mean"])], bins))
-            i += len(p["mean"])
+            out.append(self._marginal_cdf(p, ys[i:i + self._rows(p)], bins))
+            i += self._rows(p)
         return torch.cat(out).numpy()
 
     def joint_logpdf(self, X, y) -> float:
@@ -277,7 +292,7 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         scaled at each row by the slope of the warp, plus the spread of the latent draws and views. On the diagonal,
         the exact variances: predict_std^2, or predict_epistemic^2 with noise=False (the function's covariance alone).
         One pass over all rows."""
-        o = self._law(X, joint=True)
+        o = self._moments(X, joint=True)
         M = self._function_cov(o["parts"][0], self._net().config["warp_bins"])
         d = M.diagonal().clamp_min(1e-300).sqrt()
         se = o["epi2"].sqrt()
@@ -300,6 +315,9 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         C = cov + torch.diag_embed(noise)
         sd = C.diagonal(dim1=-2, dim2=-1).sqrt()
         return (C / (sd[:, :, None] * sd[:, None, :])).numpy(), nu.numpy()
+
+    def _rows(self, p: dict) -> int:
+        return p["mu"].shape[1]
 
     def _processes(self, p: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Each estimator's process at the rows: function covariance (M, T, T), noise (M, T), degrees of freedom (M,)."""
@@ -339,11 +357,11 @@ class EpICLRegressor(RegressorMixin, BaseEstimator):
         """sigma_e: the standard deviation of E[y | f] over the posterior of the function f (the Student-t process's
         draw, its scale and the latent draw included), the part of the uncertainty that more training rows would
         remove."""
-        return self._law(X)["epi2"].sqrt().numpy() * self.y_scale_
+        return self._moments(X)["epi2"].sqrt().numpy() * self.y_scale_
 
     def predict_aleatoric(self, X) -> np.ndarray:
         """sigma_a = sqrt(predict_std^2 - sigma_e^2): the noise of y around the function, which stays."""
-        return self._law(X)["alea2"].sqrt().numpy() * self.y_scale_
+        return self._moments(X)["alea2"].sqrt().numpy() * self.y_scale_
 
     def sample_joint(self, X, n_samples: int = 100, noise: bool = True, random_state: int | None = None) -> np.ndarray:
         """Joint draws (n_samples, len(X)) of the labels of all rows of X at once, from the joint predictive law: each
@@ -385,7 +403,7 @@ class _MarginalCopula(EpICLRegressor):
         blocks, key, X = self._blocks(X, joint)
         if key is None:
             return self._cache
-        bins, t0, parts = self._net().config["warp_bins"], time.time(), []
+        t0, parts = time.time(), []
         with _threads(self.n_jobs):
             if not self.fit_["shared"]:
                 q = self._quantiles(X_raw, X)
@@ -396,16 +414,26 @@ class _MarginalCopula(EpICLRegressor):
                 F = copula.QuantileLaw(self._average([v.pop("q") for v in views]) if self.fit_["shared"]
                                        else torch.as_tensor(q[i0:i0 + len(b)]))
                 i0 += len(b)
-                if self._single_t():
-                    d = views[0]
-                    epi2, alea2 = copula.t_split(F, d["var_f"][0] / (d["var_f"][0] + d["noise"][0]), float(d["nu"][0]))
-                else:
-                    epi2, alea2 = copula.mix_split(views, F, bins)
-                parts.append(dict(F=F, views=views, mean=F.mean(), epi2=epi2, alea2=alea2))
+                parts.append(dict(F=F, views=views))
                 self._log(f"block {j + 1}/{len(blocks)}: {len(b)} rows x {self.views_.n} estimators", t0)
-        o = {k: torch.cat([p[k] for p in parts]) for k in ("mean", "epi2", "alea2")}
-        self._cache = o | {"key": key, "joint": joint, "parts": parts}
+        self._cache = {"key": key, "joint": joint, "parts": parts}
         return self._cache
+
+    def _split(self, p: dict) -> dict:
+        F, views = p["F"], p["views"]
+        if self._single_t():
+            d = views[0]
+            epi2, alea2 = copula.t_split(F, d["var_f"][0] / (d["var_f"][0] + d["noise"][0]), float(d["nu"][0]))
+        else:
+            epi2, alea2 = copula.mix_split(views, F, self._net().config["warp_bins"])
+        return dict(mean=F.mean(), epi2=epi2, alea2=alea2)
+
+    def _rows(self, p: dict) -> int:
+        return len(p["F"].q)
+
+    def predict(self, X) -> np.ndarray:
+        """The marginal model's predictive mean."""
+        return torch.cat([p["F"].mean() for p in self._law(X)["parts"]]).numpy() * self.y_scale_ + self.y_mean_
 
     def predict_std(self, X) -> np.ndarray:
         """The marginal model's predictive standard deviation."""
